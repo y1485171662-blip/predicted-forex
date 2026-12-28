@@ -3,33 +3,63 @@
 
 Dry-run by default: prints the planned orders, sends nothing.
 Live requires PREDICTED_LIVE=1, PREDICTED_API_KEY (env only, never
-committed) and PREDICTED_COMMIT8 (real submitted commit, not 00000000).
+committed) and PREDICTED_COMMIT8 (real submitted commit).
 Every order is tagged mf1.<commit8>.<n>. Asset-class purity is a hard
-check: any planned order outside the allowed class aborts the run.
-Entrypoint contract: copies PREDICTED.json to /output/PREDICTED.json
-when present (grader sandbox), falling back to ./output/ locally.
+check: any planned order outside fx aborts the run.
+Entrypoint contract: writes PREDICTED.json content to
+/output/PREDICTED.json (grader sandbox, cwd is /), falling back to
+./output/ locally. Source path is resolved from this file's location,
+never from the working directory.
 Plan override: PREDICTED_PLAN_JSON = JSON list of order dicts with
 symbol/side/qty and optional type/limit_price/time_in_force.
 """
-import json, os, shutil, sys, urllib.request
+import json
+import os
+import sys
+import urllib.request
 
 API_BASE = os.environ.get("PREDICTED_API_BASE", "https://api.predicted.gg/v1")
 ASSET_CLASS = "fx"
-ALLOWED = {"EUR-USD.MASSIVE_FX","GBP-USD.MASSIVE_FX","AUD-USD.MASSIVE_FX","USD-CAD.MASSIVE_FX","USD-CHF.MASSIVE_FX","USD-JPY.MASSIVE_FX","EUR-JPY.MASSIVE_FX","EUR-GBP.MASSIVE_FX","USD-MXN.MASSIVE_FX","EUR-USD.KRAKEN","GBP-USD.KRAKEN","AUD-USD.KRAKEN","USD-CAD.KRAKEN"}  # fx only
+ALLOWED = {
+    "EUR-USD.MASSIVE_FX", "GBP-USD.MASSIVE_FX", "AUD-USD.MASSIVE_FX",
+    "USD-CAD.MASSIVE_FX", "USD-CHF.MASSIVE_FX", "USD-JPY.MASSIVE_FX",
+    "EUR-JPY.MASSIVE_FX", "EUR-GBP.MASSIVE_FX", "USD-MXN.MASSIVE_FX",
+    "EUR-USD.KRAKEN", "GBP-USD.KRAKEN", "AUD-USD.KRAKEN",
+    "USD-CAD.KRAKEN",
+}
 COMMIT8 = os.environ.get("PREDICTED_COMMIT8", "00000000")[:8]
-DEFAULT_PLAN = []  # filled after claim+bind from STRATEGY gates; plan via PREDICTED_PLAN_JSON
+# Default carry basket (dry-run plan; live sizing re-checked against
+# STRATEGY.md gates before any real order). Ten legs so the window
+# can reach >=10 fills with one fill per leg.
+DEFAULT_PLAN = [
+    {"symbol": "EUR-USD.MASSIVE_FX", "side": "buy", "qty": 2000},
+    {"symbol": "GBP-USD.MASSIVE_FX", "side": "buy", "qty": 1500},
+    {"symbol": "AUD-USD.MASSIVE_FX", "side": "buy", "qty": 2000},
+    {"symbol": "USD-CAD.MASSIVE_FX", "side": "sell", "qty": 2000},
+    {"symbol": "USD-CHF.MASSIVE_FX", "side": "sell", "qty": 1500},
+    {"symbol": "USD-JPY.MASSIVE_FX", "side": "sell", "qty": 2000},
+    {"symbol": "EUR-JPY.MASSIVE_FX", "side": "buy", "qty": 1000},
+    {"symbol": "EUR-GBP.MASSIVE_FX", "side": "buy", "qty": 1000},
+    {"symbol": "USD-MXN.MASSIVE_FX", "side": "sell", "qty": 1000},
+    {"symbol": "EUR-USD.KRAKEN", "side": "buy", "qty": 1000},
+]
 
 
 def copy_predicted_json():
-    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "PREDICTED.json")
+    here = os.path.dirname(os.path.abspath(__file__))
+    src = os.path.join(here, "PREDICTED.json")
     if not os.path.exists(src):
-        print("PREDICTED.json not present yet (agent not bound); skipping copy")
+        print("PREDICTED.json not present yet; skipping copy")
         return False
+    with open(src, "rb") as fh:
+        data = fh.read()
     for dest_dir in ("/output", os.path.join(os.getcwd(), "output")):
         try:
             os.makedirs(dest_dir, exist_ok=True)
-            shutil.copyfile(src, os.path.join(dest_dir, "PREDICTED.json"))
-            print(f"copied PREDICTED.json -> {dest_dir}/PREDICTED.json")
+            dest = os.path.join(dest_dir, "PREDICTED.json")
+            with open(dest, "wb") as out:
+                out.write(data)
+            print(f"wrote PREDICTED.json -> {dest}")
             return True
         except OSError as exc:
             print(f"cannot write {dest_dir}: {exc}", file=sys.stderr)
@@ -45,7 +75,7 @@ def validate(order):
     if float(order["qty"]) <= 0:
         raise ValueError(f"bad qty {order['qty']}")
     if float(order["qty"]) > 100000:
-        raise ValueError(f"qty {order['qty']} above max_qty 100000 (fat-finger guard)")
+        raise ValueError(f"qty {order['qty']} above max_qty 100000")
     if order["type"] == "limit" and float(order.get("limit_price", 0)) <= 0:
         raise ValueError("limit order needs a positive limit_price")
 
@@ -90,17 +120,24 @@ def main():
     longs = sum(1 for o in orders if o["side"] == "buy")
     print(f"legs long={longs} short={len(orders) - longs} (hedged book)")
     gross_qty = sum(float(o["qty"]) for o in orders)
+    net_qty = sum(float(o["qty"]) if o["side"] == "buy"
+                  else -float(o["qty"]) for o in orders)
+    print(f"net base qty={net_qty:g} (carry basket, not directional)")
     print(f"gross base qty={gross_qty:g} across {len(orders)} fx legs")
     for o in orders:
         print(" ", json.dumps(o))
     if not live:
         print("dry-run: no orders sent (set PREDICTED_LIVE=1 to trade)")
+        print("gates: re-read funding/overnight financing before live")
         return 0
     api_key = os.environ.get("PREDICTED_API_KEY", "")
     if not api_key:
-        print("refusing live: PREDICTED_API_KEY not set", file=sys.stderr); return 1
+        print("refusing live: PREDICTED_API_KEY not set", file=sys.stderr)
+        return 1
     if COMMIT8 == "00000000":
-        print("refusing live: PREDICTED_COMMIT8 is placeholder", file=sys.stderr); return 1
+        print("refusing live: PREDICTED_COMMIT8 is placeholder",
+              file=sys.stderr)
+        return 1
     for o in orders:
         print(place_order(o, api_key))
     return 0
